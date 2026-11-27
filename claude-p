@@ -51,7 +51,7 @@ LOG_FILE    = REPO_DIR / "logs/claude-p-usage.log"
 RATE_FILE   = Path("/tmp/claude-p-rate")        # "YYYY-MM-DDTHH,count"
 ALERT_FILE  = Path("/tmp/claude-p-alert")       # "YYYY-MM-DDTHH,tier" — last email sent
 ALERT_TO    = "you@example.com"
-NOTIFY      = Path.home() / "apps" / "gmail-notify" / "send-email.py"
+NOTIFY      = Path.home() / "apps" / "email-sender" / "send-email.py"
 
 WARN_LIMIT  = 100   # send warning email, call proceeds
 HARD_LIMIT  = 400   # send critical email, call is suppressed
@@ -90,7 +90,7 @@ def increment_count() -> int:
 # ── Gmail alert ───────────────────────────────────────────────────────────────
 
 def send_alert_email(subject: str, body: str):
-    """Shell out to the canonical notify wrapper at gmail-notify/send-email.py.
+    """Shell out to the canonical notify wrapper at email-sender/send-email.py.
 
     Replaces an earlier inline Resend POST that defaulted to a wrong sender
     (`noreply@example.com`) and a wrong recipient (`you@example.com`),
