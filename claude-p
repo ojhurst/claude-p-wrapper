@@ -131,6 +131,32 @@ def brain_paused_until() -> float:
         return 0.0
 
 
+USAGE_HISTORY = Path.home() / "apps" / "cc" / "state" / "usage-history.jsonl"
+USAGE_STALE_S = 3 * 3600
+
+
+def brain_cap(now: float | None = None) -> tuple[int, str]:
+    """The brain's hourly cap, balanced against your real limits (James, 2026-12-06: "smart enough to know if it's up
+    against a five-hour limit or a weekly limit ... load balancing against usage"). 40 is the most; it shrinks as the
+    5-hour window or the week fills, and halves when the usage reading is over 3 hours old (it cannot see, so it sips)."""
+    now = now or time.time()
+    try:
+        last = json.loads(USAGE_HISTORY.read_text().strip().splitlines()[-1])
+        age = now - datetime.fromisoformat(last["ts"]).timestamp()
+        five, week = last.get("five_hour"), last.get("seven_day")
+        reset = datetime.fromisoformat(str(last.get("seven_day_resets_at", "")).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return BRAIN_HOURLY_CAP // 2, "usage unknown"
+    if age > USAGE_STALE_S or five is None or week is None:
+        return BRAIN_HOURLY_CAP // 2, f"usage reading {int(age // 3600)} hours old"
+    week_gone = max(0.0, min(100.0, (168 - max(0.0, (reset - now) / 3600)) / 168 * 100))
+    if five >= 85 or week >= 92:
+        return 4, f"5-hour window {five:.0f}% used, week {week:.0f}%"
+    if five >= 65 or week - week_gone > 10:
+        return BRAIN_HOURLY_CAP // 2, f"5-hour window {five:.0f}% used, week {week:.0f}% with {week_gone:.0f}% gone"
+    return BRAIN_HOURLY_CAP, f"5-hour window {five:.0f}% used, week {week:.0f}% with {week_gone:.0f}% gone"
+
+
 def brain_gate():
     """(allowed, why). Counts the call when allowed."""
     until = brain_paused_until()
@@ -138,8 +164,9 @@ def brain_gate():
         at = datetime.fromtimestamp(until, LOG_TZ).strftime("%-I:%M %p %Z")
         return False, f"brain paused after a usage-limit error until {at}"
     n = brain_count()
-    if n >= BRAIN_HOURLY_CAP:
-        return False, f"brain hourly cap reached ({n} of {BRAIN_HOURLY_CAP} this hour)"
+    cap, basis = brain_cap()
+    if n >= cap:
+        return False, f"brain hourly cap reached ({n} of {cap} this hour; {basis})"
     try:
         BRAIN_RATE_FILE.write_text(f"{current_hour_key()},{n + 1}")
     except Exception:
@@ -1168,10 +1195,11 @@ def main():
             print(f"paused after a usage-limit error until "
                   f"{datetime.fromtimestamp(until, LOG_TZ).strftime('%-I:%M %p %Z')}")
             sys.exit(BRAIN_BUSY_EXIT)
-        if n >= BRAIN_HOURLY_CAP:
-            print(f"hourly cap reached ({n} of {BRAIN_HOURLY_CAP} this hour)")
+        cap, basis = brain_cap()
+        if n >= cap:
+            print(f"hourly cap reached ({n} of {cap} this hour; {basis})")
             sys.exit(BRAIN_BUSY_EXIT)
-        print(f"ok ({n} of {BRAIN_HOURLY_CAP} this hour)")
+        print(f"ok ({n} of {cap} this hour; {basis})")
         sys.exit(0)
     raw_args = sys.argv[1:]
     args, image_paths = extract_images(raw_args)

@@ -20,7 +20,7 @@ trap restore EXIT
 
 mkdir -p "$T/james-brain/ingest"
 printf '%s\n' "import subprocess, sys" \
-  "r = subprocess.run([sys.argv[1], '-p', 'say ok'], capture_output=True, text=True)" \
+  "r = subprocess.run([sys.argv[1], '-p', 'say ok'], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)" \
   "print(r.returncode)" > "$T/james-brain/ingest/fake_brain_job.py"
 fail=0
 check() { if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: got $2, wanted $3"; fail=1; fi; }
