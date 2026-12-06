@@ -37,7 +37,8 @@ import threading
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -86,6 +87,86 @@ def increment_count() -> int:
     except Exception:
         pass
     return count
+
+# ── James Brain budget (James, 2026-12-06) ───────────────────────────────────
+# "I want to put a limit on the brain" ... cap it at 40 calls an hour, and "stop
+# retrying after a usage-limit error". A brain call is any claude-p started by a
+# script under ~/apps/james-brain/. Measured over Nov 29 - Dec 6, 2026: a normal
+# brain hour made 8 calls, a busy one 27, the worst 100. Calls James starts himself
+# (a deep dive, a reply draft) are never capped.
+BRAIN_HOURLY_CAP   = 40
+BRAIN_RATE_FILE    = Path("/tmp/claude-p-brain-rate")    # "YYYY-MM-DDTHH,count"
+BRAIN_PAUSE_FILE   = Path("/tmp/claude-p-brain-pause")   # JSON {"until": epoch, "why": str}
+BRAIN_EXEMPT       = {"reply_drafter.py", "deep_dive.py", "person-deep-dive"}
+BRAIN_BUSY_EXIT    = 75   # EX_TEMPFAIL: "not now, try later"
+BRAIN_PAUSE_DEFAULT_S = 60 * 60
+# "You've hit your session limit · resets 9:20pm (America/Denver)"
+BRAIN_LIMIT_RE = re.compile(r"hit your (?:session |weekly |5-hour )?limit[^\n]*?resets\s+(\d{1,2})(?::(\d{2}))?\s*([ap]m)", re.I)
+
+
+def brain_caller() -> bool:
+    """True when the parent process is a James Brain script."""
+    try:
+        out = subprocess.check_output(["ps", "-p", str(os.getppid()), "-o", "command="],
+                                      text=True, timeout=2)
+        return "/james-brain/" in out
+    except Exception:
+        return False
+
+
+def brain_count() -> int:
+    key = current_hour_key()
+    try:
+        stored_key, n = BRAIN_RATE_FILE.read_text().strip().split(",", 1)
+        return int(n) if stored_key == key else 0
+    except Exception:
+        return 0
+
+
+def brain_paused_until() -> float:
+    try:
+        until = float(json.loads(BRAIN_PAUSE_FILE.read_text()).get("until", 0))
+        return until if until > time.time() else 0.0
+    except Exception:
+        return 0.0
+
+
+def brain_gate():
+    """(allowed, why). Counts the call when allowed."""
+    until = brain_paused_until()
+    if until:
+        at = datetime.fromtimestamp(until, LOG_TZ).strftime("%-I:%M %p %Z")
+        return False, f"brain paused after a usage-limit error until {at}"
+    n = brain_count()
+    if n >= BRAIN_HOURLY_CAP:
+        return False, f"brain hourly cap reached ({n} of {BRAIN_HOURLY_CAP} this hour)"
+    try:
+        BRAIN_RATE_FILE.write_text(f"{current_hour_key()},{n + 1}")
+    except Exception:
+        pass
+    return True, ""
+
+
+def brain_limit_reset(text: str, now: datetime | None = None) -> float:
+    """Epoch of the reset time the CLI printed, else an hour from now."""
+    now = now or datetime.now(LOG_TZ)
+    m = BRAIN_LIMIT_RE.search(text or "")
+    if not m:
+        return now.timestamp() + BRAIN_PAUSE_DEFAULT_S if re.search(
+            r"hit your (?:session |weekly |5-hour )?limit|(?:usage|session|weekly|5-hour) limit reached",
+            text or "", re.I) else 0.0
+    hour = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
+    at = now.replace(hour=hour, minute=int(m.group(2) or 0), second=0, microsecond=0)
+    if at <= now:
+        at += timedelta(days=1)
+    return at.timestamp()
+
+
+def brain_pause(until: float, why: str):
+    try:
+        BRAIN_PAUSE_FILE.write_text(json.dumps({"until": until, "why": why[:200]}))
+    except Exception:
+        pass
 
 # ── Gmail alert ───────────────────────────────────────────────────────────────
 
@@ -1078,6 +1159,20 @@ def main():
         select_auth_env(env)
         print(json.dumps(account_guard(env)))
         sys.exit(0)
+    # Brain budget check (CLAUDE_P_BRAIN_CHECK=1 claude-p): exit 0 if a James Brain
+    # job may call Claude now, 75 with the reason if not. Counts nothing, calls nothing.
+    if os.environ.get("CLAUDE_P_BRAIN_CHECK"):
+        until = brain_paused_until()
+        n = brain_count()
+        if until:
+            print(f"paused after a usage-limit error until "
+                  f"{datetime.fromtimestamp(until, LOG_TZ).strftime('%-I:%M %p %Z')}")
+            sys.exit(BRAIN_BUSY_EXIT)
+        if n >= BRAIN_HOURLY_CAP:
+            print(f"hourly cap reached ({n} of {BRAIN_HOURLY_CAP} this hour)")
+            sys.exit(BRAIN_BUSY_EXIT)
+        print(f"ok ({n} of {BRAIN_HOURLY_CAP} this hour)")
+        sys.exit(0)
     raw_args = sys.argv[1:]
     args, image_paths = extract_images(raw_args)
     caller = detect_caller()
@@ -1151,6 +1246,17 @@ def main():
         sys.exit(0)
     if count > HARD_LIMIT and caller in EXEMPT_CALLERS:
         base_entry["exempt"] = True
+
+    # James Brain budget: 40 calls an hour, and a pause after a usage-limit error.
+    is_brain = brain_caller()
+    if is_brain:
+        base_entry["brain"] = True
+        if caller not in BRAIN_EXEMPT:
+            ok, why = brain_gate()
+            if not ok:
+                sys.stderr.write(f"[claude-p] skipped: {why}. The job tries again on its next run.\n")
+                log({**base_entry, "suppressed": True, "error_category": "brain_budget", "why": why})
+                sys.exit(BRAIN_BUSY_EXIT)
 
     # ── SDK path: DISABLED (Build 18) ─────────────────────────────────────
     # The SDK path (Build 15) called the Anthropic API directly but silently
@@ -1374,6 +1480,17 @@ def main():
     served_by_brain = False
     brain_out = None
     brain_reason = ""
+    if is_brain and exit_code != 0:
+        # A James Brain job that hits the plan's limit stops every brain call until
+        # the reset, instead of retrying into it (and never spends API credits).
+        limit_text = (stdout_buf[:USAGE_LIMIT_SCAN_BYTES] + b"\n"
+                      + stderr_buf[-USAGE_LIMIT_SCAN_BYTES:]).decode("utf-8", errors="ignore")
+        until = brain_limit_reset(limit_text) if (usage_limited or "limit" in limit_text.lower()) else 0.0
+        if until:
+            brain_pause(until, limit_text.strip()[:200])
+            base_entry["brain_paused_until"] = datetime.fromtimestamp(until, LOG_TZ).isoformat()
+            if max_failure == "usage_limit":
+                max_failure = ""   # no API-key failover for brain jobs
     if max_failure and not inner:
         try:
             brain_out, brain_reason = brain_serve(args, stdin_data, parse_model(args))
